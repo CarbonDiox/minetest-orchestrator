@@ -1,0 +1,11 @@
+
+
+-------------
+  Separator
+-------------
+
+2026-05-16 20:15:51: ACTION[Main]: World at [/var/games/minetest-server/.minetest/worlds/testgame2]
+2026-05-16 20:15:51: ACTION[Main]: Server for gameid="minetest" listening on 0.0.0.0:30001.
+2026-05-16 20:23:45: ACTION[Server]: nuano1 [127.0.0.1] joins game. List of players: nuano1
+2026-05-16 20:24:13: [Main]: INFO: signal_handler(): Ctrl-C pressed, shutting down.
+2026-05-16 20:24:13: ACTION[Main]: Server: Shutting down
