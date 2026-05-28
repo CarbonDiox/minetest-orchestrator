@@ -1,23 +1,28 @@
 'use strict';
 
 import http from 'http';
+import https from 'https';
 import { execSync, spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import AdmZip from 'adm-zip';
 
 const HOST = '0.0.0.0';
 const PORT = 8890;
 const SECRET = 'yEeTVZEVpTzQvt2CRpMrduJXrLWxrLTrB2uim7xESGKGE4IpIzEbHiY3gzX20Jcm';
+const INTERNAL_SECRET = 'plex_int_KJ8mNqR2vX4wZpT6yHsA9bLcDgEuFj3k';
 const MANAGE_URL = 'http://127.0.0.1:8889';
 const WORLDS_DIR = '/var/games/minetest-server/.minetest/worlds';
+const MOD_TEXTURES_DIR = '/var/games/minetest-server/.minetest/mods/plextoria_core/textures';
 const PORT_MIN = 30001;
 const PORT_MAX = 30999;
 const VIP_BASE = '192.168.0';
 const VIP_MIN = 2;
 const VIP_MAX = 254;
 const STATE_FILE = '/home/darius/minetest-orchestrator/state.json';
+const LOGS_DIR = '/home/darius/minetest-orchestrator/logs';
+const WEB_BASE = 'https://plextoria.com';
 
-// Track running servers: gameId -> { port, vip, process }
 const servers = new Map();
 
 function getUsedPorts() {
@@ -71,12 +76,60 @@ function createWorld(gameId) {
     return worldPath;
 }
 
+function generateRuntimeConf(worldPath) {
+    const globalConf = fs.existsSync('/etc/minetest/minetest.conf')
+        ? fs.readFileSync('/etc/minetest/minetest.conf', 'utf8')
+        : '';
+    const overridesPath = path.join(worldPath, 'world_overrides.conf');
+    const overrides = fs.existsSync(overridesPath)
+        ? fs.readFileSync(overridesPath, 'utf8')
+        : '';
+    const worldMtPath = path.join(worldPath, 'world.mt');
+    const worldMt = fs.existsSync(worldMtPath)
+        ? fs.readFileSync(worldMtPath, 'utf8')
+        : '';
+    const WORLD_MT_KEYS = ['creative_mode', 'enable_pvp', 'enable_damage'];
+    let merged = globalConf;
+    const applyConf = (source) => {
+        for (const line of source.split('\n')) {
+            const m = line.match(/^(\w+)\s*=\s*(.+)$/);
+            if (!m) continue;
+            const [, key, value] = m;
+            const keyRe = new RegExp(`^${key}\\s*=.*$`, 'm');
+            if (keyRe.test(merged)) {
+                merged = merged.replace(keyRe, `${key} = ${value.trim()}`);
+            } else {
+                merged += `\n${key} = ${value.trim()}\n`;
+            }
+        }
+    };
+    applyConf(overrides);
+    // world.mt keys override everything for world-specific settings
+    for (const line of worldMt.split('\n')) {
+        const m = line.match(/^(\w+)\s*=\s*(.+)$/);
+        if (!m) continue;
+        const [, key, value] = m;
+        if (!WORLD_MT_KEYS.includes(key)) continue;
+        const keyRe = new RegExp(`^${key}\\s*=.*$`, 'm');
+        if (keyRe.test(merged)) {
+            merged = merged.replace(keyRe, `${key} = ${value.trim()}`);
+        } else {
+            merged += `\n${key} = ${value.trim()}\n`;
+        }
+    }
+    const runtimeConfPath = path.join(worldPath, 'world_runtime.conf');
+    fs.writeFileSync(runtimeConfPath, merged);
+    return runtimeConfPath;
+}
+
 function startServer(gameId, worldPath, port) {
+    const logPath = path.join(LOGS_DIR, `${gameId}.log`);
+    const runtimeConfPath = generateRuntimeConf(worldPath);
     const proc = spawn('/usr/lib/minetest/minetestserver', [
         '--world', worldPath,
         '--port', String(port),
-        '--config', '/etc/minetest/minetest.conf',
-        '--logfile', `/home/darius/minetest-orchestrator/logs/${gameId}.log`,
+        '--config', runtimeConfPath,
+        '--logfile', logPath,
     ], {
         detached: true,
         stdio: 'ignore',
@@ -113,7 +166,6 @@ function stopServer(gameId) {
         if (typeof proc.on === 'function') {
             proc.once('exit', onExit);
         } else {
-            // Restored process tracked by PID only -- poll until it's gone
             const interval = setInterval(() => {
                 try {
                     process.kill(proc.pid, 0);
@@ -129,6 +181,28 @@ function stopServer(gameId) {
         }
 
         proc.kill('SIGTERM');
+    });
+}
+
+function waitForServerReady(logPath, timeout = 30000) {
+    return new Promise((resolve, reject) => {
+        const start = Date.now();
+        const interval = setInterval(() => {
+            try {
+                const content = fs.readFileSync(logPath, 'utf8');
+                if (content.includes('listening on')) {
+                    clearInterval(interval);
+                    resolve();
+                    return;
+                }
+            } catch {
+                // Log not yet created, keep polling
+            }
+            if (Date.now() - start > timeout) {
+                clearInterval(interval);
+                reject(new Error('Server did not become ready within 30 seconds'));
+            }
+        }, 500);
     });
 }
 
@@ -159,12 +233,177 @@ function loadState() {
     }
 }
 
+function fetchAndSaveSkin(userId, username) {
+    return new Promise((resolve, reject) => {
+        const url = `${WEB_BASE}/api/skins/${userId}`;
+        https.get(url, (res) => {
+            if (res.statusCode !== 200) {
+                res.resume();
+                return reject(new Error(`Skin fetch failed with status ${res.statusCode}`));
+            }
+            const chunks = [];
+            res.on('data', (chunk) => chunks.push(chunk));
+            res.on('end', () => {
+                const buf = Buffer.concat(chunks);
+                const destPath = path.join(MOD_TEXTURES_DIR, `player_${username}.png`);
+                fs.writeFile(destPath, buf, (err) => {
+                    if (err) return reject(err);
+                    console.log(`[orchestrator] Saved skin for ${username} (${buf.length} bytes)`);
+                    resolve(destPath);
+                });
+            });
+        }).on('error', reject);
+    });
+}
+
+async function preloadAllSkins() {
+    console.log('[orchestrator] Preloading all skins...');
+    try {
+        const data = await new Promise((resolve, reject) => {
+            const req = https.request(`${WEB_BASE}/api/internal/skins/all`, {
+                method: 'GET',
+                headers: { 'x-plextoria-secret': INTERNAL_SECRET },
+            }, (res) => {
+                if (res.statusCode !== 200) {
+                    res.resume();
+                    return reject(new Error(`skins/all returned ${res.statusCode}`));
+                }
+                const chunks = [];
+                res.on('data', (chunk) => chunks.push(chunk));
+                res.on('end', () => {
+                    try { resolve(JSON.parse(Buffer.concat(chunks).toString())); }
+                    catch (e) { reject(e); }
+                });
+            });
+            req.on('error', reject);
+            req.end();
+        });
+
+        const users = data.users ?? [];
+        console.log(`[orchestrator] Fetching skins for ${users.length} users...`);
+
+        for (const user of users) {
+            if (!user.id || !user.username) continue;
+            if (!/^[a-zA-Z0-9_-]+$/.test(user.username)) continue;
+            try {
+                await fetchAndSaveSkin(user.id, user.username);
+            } catch (err) {
+                console.error(`[orchestrator] Skin preload failed for ${user.username}:`, err.message);
+            }
+            await new Promise(r => setTimeout(r, 50));
+        }
+
+        console.log(`[orchestrator] Skin preload complete (${users.length} users)`);
+    } catch (err) {
+        console.error('[orchestrator] Skin preload failed:', err.message);
+    }
+}
+
+// Fetch enabled mods from web server and deploy them into the world's worldmods directory.
+// Stale user mod directories (prefixed user_) that are no longer enabled are removed.
+// Failures are logged but never block world startup.
+async function syncWorldMods(gameId, worldPath) {
+    const worldModsPath = path.join(worldPath, 'worldmods');
+
+    let mods = [];
+    try {
+        const data = await new Promise((resolve, reject) => {
+            const req = https.request(`${WEB_BASE}/api/internal/worlds/${gameId}/mods`, {
+                method: 'GET',
+                headers: { 'x-plextoria-secret': INTERNAL_SECRET },
+            }, (res) => {
+                if (res.statusCode !== 200) {
+                    res.resume();
+                    return reject(new Error(`mods list returned ${res.statusCode}`));
+                }
+                const chunks = [];
+                res.on('data', chunk => chunks.push(chunk));
+                res.on('end', () => {
+                    try { resolve(JSON.parse(Buffer.concat(chunks).toString())); }
+                    catch (e) { reject(e); }
+                });
+            });
+            req.on('error', reject);
+            req.end();
+        });
+        mods = data.mods ?? [];
+    } catch (err) {
+        console.error(`[orchestrator] Failed to fetch mod list for ${gameId}:`, err.message);
+        return;
+    }
+
+    // Remove stale user mod directories no longer in the enabled list
+    const deliveredNames = new Set(mods.map(m => m.deliveredName));
+    try {
+        const existing = fs.readdirSync(worldModsPath);
+        for (const entry of existing) {
+            if (entry.startsWith('user_') && !deliveredNames.has(entry)) {
+                fs.rmSync(path.join(worldModsPath, entry), { recursive: true, force: true });
+                console.log(`[orchestrator] Removed stale mod ${entry} from ${gameId}`);
+            }
+        }
+    } catch (err) {
+        console.error(`[orchestrator] Failed to clean stale mods for ${gameId}:`, err.message);
+    }
+
+    // Download and extract each enabled mod
+    for (const mod of mods) {
+        const destDir = path.join(worldModsPath, mod.deliveredName);
+        try {
+            const zipBuffer = await new Promise((resolve, reject) => {
+                const req = https.request(
+                    `${WEB_BASE}/api/internal/worlds/${gameId}/mods/${mod.id}/download`,
+                    {
+                        method: 'GET',
+                        headers: { 'x-plextoria-secret': INTERNAL_SECRET },
+                    },
+                    (res) => {
+                        if (res.statusCode !== 200) {
+                            res.resume();
+                            return reject(new Error(`mod download returned ${res.statusCode}`));
+                        }
+                        const chunks = [];
+                        res.on('data', chunk => chunks.push(chunk));
+                        res.on('end', () => resolve(Buffer.concat(chunks)));
+                    }
+                );
+                req.on('error', reject);
+                req.end();
+            });
+
+            fs.rmSync(destDir, { recursive: true, force: true });
+            fs.mkdirSync(destDir, { recursive: true });
+            const zip = new AdmZip(zipBuffer);
+            zip.extractAllTo(destDir, true);
+            console.log(`[orchestrator] Deployed mod ${mod.deliveredName} for ${gameId}`);
+        } catch (err) {
+            console.error(`[orchestrator] Failed to deploy mod ${mod.name} for ${gameId}:`, err.message);
+        }
+    }
+
+    if (mods.length > 0) {
+        console.log(`[orchestrator] Mod sync complete for ${gameId} (${mods.length} mod${mods.length === 1 ? '' : 's'})`);
+    }
+}
+
 function jsonResponse(res, status, data) {
     res.writeHead(status, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(data));
 }
 
-const server = http.createServer((req, res) => {
+function readBody(req) {
+    return new Promise((resolve, reject) => {
+        let body = '';
+        req.on('data', chunk => { body += chunk; });
+        req.on('end', () => {
+            try { resolve(JSON.parse(body)); }
+            catch { resolve({}); }
+        });
+        req.on('error', reject);
+    });
+}
+
+const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${HOST}`);
 
     if (req.headers['x-orchestrator-secret'] !== SECRET) {
@@ -173,7 +412,6 @@ const server = http.createServer((req, res) => {
         return;
     }
 
-    // POST /start?gameId=abc123
     if (req.method === 'POST' && url.pathname === '/start') {
         const gameId = url.searchParams.get('gameId');
         if (!gameId || !/^[a-zA-Z0-9_-]+$/.test(gameId)) {
@@ -187,6 +425,7 @@ const server = http.createServer((req, res) => {
             const port = findFreePort();
             const vip = findFreeVip();
             const worldPath = createWorld(gameId);
+            await syncWorldMods(gameId, worldPath);
             const proc = startServer(gameId, worldPath, port);
             servers.set(gameId, { port, vip, process: proc });
             registerRoute(vip, port);
@@ -198,7 +437,6 @@ const server = http.createServer((req, res) => {
             return jsonResponse(res, 500, { error: err.message });
         }
 
-    // POST /stop?gameId=abc123
     } else if (req.method === 'POST' && url.pathname === '/stop') {
         const gameId = url.searchParams.get('gameId');
         if (!gameId || !servers.has(gameId)) {
@@ -208,7 +446,6 @@ const server = http.createServer((req, res) => {
             jsonResponse(res, 200, { ok: true });
         });
 
-    // GET /status
     } else if (req.method === 'GET' && url.pathname === '/status') {
         const list = [];
         for (const [gameId, { port, vip }] of servers) {
@@ -216,12 +453,185 @@ const server = http.createServer((req, res) => {
         }
         return jsonResponse(res, 200, list);
 
+    } else if (req.method === 'POST' && url.pathname === '/restart') {
+        const gameId = url.searchParams.get('gameId');
+        if (!gameId || !/^[a-zA-Z0-9_-]+$/.test(gameId)) {
+            return jsonResponse(res, 400, { error: 'Invalid or missing gameId' });
+        }
+        try {
+            if (servers.has(gameId)) {
+                await stopServer(gameId);
+            }
+            const port = findFreePort();
+            const vip = findFreeVip();
+            const worldPath = createWorld(gameId);
+            const logPath = path.join(LOGS_DIR, `${gameId}.log`);
+            try { fs.writeFileSync(logPath, ''); } catch {}
+
+            await preloadAllSkins();
+            await syncWorldMods(gameId, worldPath);
+
+            const proc = startServer(gameId, worldPath, port);
+            servers.set(gameId, { port, vip, process: proc });
+            registerRoute(vip, port);
+            saveState();
+            await waitForServerReady(logPath, 30000);
+            console.log(`[orchestrator] Restarted ${gameId} on ${vip}:${port}`);
+            return jsonResponse(res, 200, { gameId, vip, port });
+        } catch (err) {
+            console.error(`[orchestrator] Failed to restart ${gameId}:`, err);
+            return jsonResponse(res, 500, { error: err.message });
+        }
+
+    } else if (req.method === 'POST' && url.pathname === '/skin') {
+        const body = await readBody(req);
+        const { userId, username } = body;
+        if (!userId || !username) {
+            return jsonResponse(res, 400, { error: 'Missing userId or username' });
+        }
+        if (!/^[a-zA-Z0-9_-]+$/.test(username)) {
+            return jsonResponse(res, 400, { error: 'Invalid username' });
+        }
+        try {
+            await fetchAndSaveSkin(userId, username);
+            return jsonResponse(res, 200, { ok: true });
+        } catch (err) {
+            console.error(`[orchestrator] Skin fetch failed for ${username}:`, err);
+            return jsonResponse(res, 500, { error: err.message });
+        }
+
+    } else if (req.method === 'GET' && url.pathname === '/world/config/get') {
+        const gameId = url.searchParams.get('gameId');
+        if (!gameId || !/^[a-zA-Z0-9_-]+$/.test(gameId)) {
+            return jsonResponse(res, 400, { error: 'Invalid or missing gameId' });
+        }
+        const defaults = { creativeMode: false, pvp: true, damage: true, timeSpeed: 72, maxUsers: 15, defaultPrivs: 'interact, shout', visitorInteract: true };
+        const worldMtPath = path.join(WORLDS_DIR, gameId, 'world.mt');
+        if (!fs.existsSync(worldMtPath)) {
+            return jsonResponse(res, 200, defaults);
+        }
+        const readConfKey = (content, key, defaultVal) => {
+            const m = content.match(new RegExp(`^${key}\\s*=\\s*(.+)$`, 'm'));
+            return m ? m[1].trim() : defaultVal;
+        };
+        const worldMt = fs.readFileSync(worldMtPath, 'utf8');
+        const creativeMode = readConfKey(worldMt, 'creative_mode', 'false') === 'true';
+        const pvp = readConfKey(worldMt, 'enable_pvp', 'true') === 'true';
+        const damage = readConfKey(worldMt, 'enable_damage', 'true') === 'true';
+        const overridesPath = path.join(WORLDS_DIR, gameId, 'world_overrides.conf');
+        const overridesContent = fs.existsSync(overridesPath) ? fs.readFileSync(overridesPath, 'utf8') : '';
+        const timeSpeed = parseInt(readConfKey(overridesContent, 'time_speed', '72'), 10);
+        const maxUsers = parseInt(readConfKey(overridesContent, 'max_users', '15'), 10);
+        const defaultPrivs = readConfKey(overridesContent, 'default_privs', 'interact, shout');
+        const visitorInteract = readConfKey(overridesContent, 'visitor_interact', 'true') !== 'false';
+        return jsonResponse(res, 200, { creativeMode, pvp, damage, timeSpeed, maxUsers, defaultPrivs, visitorInteract });
+
+    } else if (req.method === 'POST' && url.pathname === '/world/config/set') {
+        const gameId = url.searchParams.get('gameId');
+        if (!gameId || !/^[a-zA-Z0-9_-]+$/.test(gameId)) {
+            return jsonResponse(res, 400, { error: 'Invalid or missing gameId' });
+        }
+        const body = await readBody(req);
+        const { creativeMode, pvp, damage, timeSpeed, maxUsers, defaultPrivs, visitorInteract } = body;
+        const ALLOWED_PRIVS = new Set(['interact', 'shout', 'fly', 'fast', 'noclip']);
+
+        const worldMtUpdates = [];
+        const overrideUpdates = [];
+
+        if (creativeMode !== undefined) {
+            if (typeof creativeMode !== 'boolean') return jsonResponse(res, 400, { error: 'creativeMode must be a boolean' });
+            worldMtUpdates.push({ key: 'creative_mode', value: String(creativeMode) });
+        }
+        if (pvp !== undefined) {
+            if (typeof pvp !== 'boolean') return jsonResponse(res, 400, { error: 'pvp must be a boolean' });
+            worldMtUpdates.push({ key: 'enable_pvp', value: String(pvp) });
+        }
+        if (damage !== undefined) {
+            if (typeof damage !== 'boolean') return jsonResponse(res, 400, { error: 'damage must be a boolean' });
+            worldMtUpdates.push({ key: 'enable_damage', value: String(damage) });
+        }
+        if (timeSpeed !== undefined) {
+            if (!Number.isInteger(timeSpeed) || timeSpeed < 0) return jsonResponse(res, 400, { error: 'timeSpeed must be a non-negative integer' });
+            overrideUpdates.push({ key: 'time_speed', value: String(timeSpeed) });
+        }
+        if (maxUsers !== undefined) {
+            if (!Number.isInteger(maxUsers) || maxUsers < 1 || maxUsers > 100) return jsonResponse(res, 400, { error: 'maxUsers must be between 1 and 100' });
+            overrideUpdates.push({ key: 'max_users', value: String(maxUsers) });
+        }
+        if (defaultPrivs !== undefined) {
+            if (typeof defaultPrivs !== 'string') return jsonResponse(res, 400, { error: 'defaultPrivs must be a string' });
+            const privList = defaultPrivs.split(',').map(p => p.trim()).filter(Boolean);
+            if (!privList.includes('interact')) return jsonResponse(res, 400, { error: 'interact priv is required' });
+            if (!privList.every(p => ALLOWED_PRIVS.has(p))) return jsonResponse(res, 400, { error: 'Invalid priv in defaultPrivs' });
+            overrideUpdates.push({ key: 'default_privs', value: privList.join(', ') });
+        }
+        if (visitorInteract !== undefined) {
+            if (typeof visitorInteract !== 'boolean') return jsonResponse(res, 400, { error: 'visitorInteract must be a boolean' });
+            overrideUpdates.push({ key: 'visitor_interact', value: String(visitorInteract) });
+        }
+        if (worldMtUpdates.length === 0 && overrideUpdates.length === 0) return jsonResponse(res, 400, { error: 'No valid settings provided' });
+
+        const worldPath = path.join(WORLDS_DIR, gameId);
+        const worldMtPath = path.join(worldPath, 'world.mt');
+        if (!fs.existsSync(worldMtPath)) {
+            return jsonResponse(res, 404, { error: 'World not found' });
+        }
+
+        const writeConfKey = (content, key, value) => {
+            if (new RegExp(`^${key}\\s*=`, 'm').test(content)) {
+                return content.replace(new RegExp(`^${key}\\s*=.*$`, 'm'), `${key} = ${value}`);
+            }
+            return content + `\n${key} = ${value}\n`;
+        };
+
+        if (worldMtUpdates.length > 0) {
+            let worldMt = fs.readFileSync(worldMtPath, 'utf8');
+            for (const { key, value } of worldMtUpdates) {
+                worldMt = writeConfKey(worldMt, key, value);
+                console.log(`[orchestrator] Set ${key}=${value} for ${gameId} (world.mt)`);
+            }
+            fs.writeFileSync(worldMtPath, worldMt);
+        }
+
+        if (overrideUpdates.length > 0) {
+            const overridesPath = path.join(worldPath, 'world_overrides.conf');
+            let overridesContent = fs.existsSync(overridesPath) ? fs.readFileSync(overridesPath, 'utf8') : '';
+            for (const { key, value } of overrideUpdates) {
+                overridesContent = writeConfKey(overridesContent, key, value);
+                console.log(`[orchestrator] Set ${key}=${value} for ${gameId} (overrides)`);
+            }
+            fs.writeFileSync(overridesPath, overridesContent);
+        }
+
+        if (servers.has(gameId)) {
+            try {
+                await stopServer(gameId);
+                const port = findFreePort();
+                const vip = findFreeVip();
+                const logPath = path.join(LOGS_DIR, `${gameId}.log`);
+                try { fs.writeFileSync(logPath, ''); } catch {}
+                await preloadAllSkins();
+                await syncWorldMods(gameId, worldPath);
+                const proc = startServer(gameId, worldPath, port);
+                servers.set(gameId, { port, vip, process: proc });
+                registerRoute(vip, port);
+                saveState();
+                await waitForServerReady(logPath, 30000);
+                console.log(`[orchestrator] Restarted ${gameId} after config change`);
+            } catch (err) {
+                console.error(`[orchestrator] Restart after config change failed for ${gameId}:`, err);
+            }
+        }
+
+        return jsonResponse(res, 200, { ok: true });
+
     } else {
         return jsonResponse(res, 404, { error: 'Not found' });
     }
 });
 
 loadState();
+preloadAllSkins();
 server.listen(PORT, HOST, () => {
     console.log(`[orchestrator] Listening on ${HOST}:${PORT}`);
 });
