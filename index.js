@@ -65,6 +65,20 @@ function createWorld(gameId) {
     if (!fs.existsSync(worldPath)) {
         fs.mkdirSync(worldPath, { recursive: true });
     }
+    const worldMtPath = path.join(worldPath, 'world.mt');
+    if (!fs.existsSync(worldMtPath)) {
+        fs.writeFileSync(worldMtPath, [
+            'gameid = minetest',
+            `world_name = ${gameId}`,
+            'backend = sqlite3',
+            'player_backend = sqlite3',
+            'auth_backend = sqlite3',
+            'mg_name = flat',
+            'enable_damage = true',
+            'enable_pvp = true',
+            'creative_mode = false',
+        ].join('\n') + '\n');
+    }
     const worldModsPath = path.join(worldPath, 'worldmods');
     if (!fs.existsSync(worldModsPath)) {
         fs.mkdirSync(worldModsPath, { recursive: true });
@@ -88,7 +102,7 @@ function generateRuntimeConf(worldPath) {
     const worldMt = fs.existsSync(worldMtPath)
         ? fs.readFileSync(worldMtPath, 'utf8')
         : '';
-    const WORLD_MT_KEYS = ['creative_mode', 'enable_pvp', 'enable_damage'];
+    const WORLD_MT_KEYS = ['creative_mode', 'enable_pvp', 'enable_damage', 'mg_name'];
     let merged = globalConf;
     const applyConf = (source) => {
         for (const line of source.split('\n')) {
@@ -104,7 +118,6 @@ function generateRuntimeConf(worldPath) {
         }
     };
     applyConf(overrides);
-    // world.mt keys override everything for world-specific settings
     for (const line of worldMt.split('\n')) {
         const m = line.match(/^(\w+)\s*=\s*(.+)$/);
         if (!m) continue;
@@ -299,9 +312,6 @@ async function preloadAllSkins() {
     }
 }
 
-// Fetch enabled mods from web server and deploy them into the world's worldmods directory.
-// Stale user mod directories (prefixed user_) that are no longer enabled are removed.
-// Failures are logged but never block world startup.
 async function syncWorldMods(gameId, worldPath) {
     const worldModsPath = path.join(worldPath, 'worldmods');
 
@@ -332,7 +342,6 @@ async function syncWorldMods(gameId, worldPath) {
         return;
     }
 
-    // Remove stale user mod directories no longer in the enabled list
     const deliveredNames = new Set(mods.map(m => m.deliveredName));
     try {
         const existing = fs.readdirSync(worldModsPath);
@@ -346,7 +355,6 @@ async function syncWorldMods(gameId, worldPath) {
         console.error(`[orchestrator] Failed to clean stale mods for ${gameId}:`, err.message);
     }
 
-    // Download and extract each enabled mod
     for (const mod of mods) {
         const destDir = path.join(worldModsPath, mod.deliveredName);
         try {
@@ -505,26 +513,28 @@ const server = http.createServer(async (req, res) => {
         if (!gameId || !/^[a-zA-Z0-9_-]+$/.test(gameId)) {
             return jsonResponse(res, 400, { error: 'Invalid or missing gameId' });
         }
-        const defaults = { creativeMode: false, pvp: true, damage: true, timeSpeed: 72, maxUsers: 15, defaultPrivs: 'interact, shout', visitorInteract: true };
-        const worldMtPath = path.join(WORLDS_DIR, gameId, 'world.mt');
-        if (!fs.existsSync(worldMtPath)) {
-            return jsonResponse(res, 200, defaults);
-        }
+        const defaults = { creativeMode: false, pvp: true, damage: true, timeSpeed: 72, maxUsers: 15, defaultPrivs: 'interact, shout', visitorInteract: true, mapgen: 'FLAT' };
         const readConfKey = (content, key, defaultVal) => {
             const m = content.match(new RegExp(`^${key}\\s*=\\s*(.+)$`, 'm'));
             return m ? m[1].trim() : defaultVal;
         };
-        const worldMt = fs.readFileSync(worldMtPath, 'utf8');
+        const worldMtPath = path.join(WORLDS_DIR, gameId, 'world.mt');
+        const overridesPath = path.join(WORLDS_DIR, gameId, 'world_overrides.conf');
+        const worldMt = fs.existsSync(worldMtPath) ? fs.readFileSync(worldMtPath, 'utf8') : '';
+        const overridesContent = fs.existsSync(overridesPath) ? fs.readFileSync(overridesPath, 'utf8') : '';
+        if (!worldMt && !overridesContent) {
+            return jsonResponse(res, 200, defaults);
+        }
         const creativeMode = readConfKey(worldMt, 'creative_mode', 'false') === 'true';
         const pvp = readConfKey(worldMt, 'enable_pvp', 'true') === 'true';
         const damage = readConfKey(worldMt, 'enable_damage', 'true') === 'true';
-        const overridesPath = path.join(WORLDS_DIR, gameId, 'world_overrides.conf');
-        const overridesContent = fs.existsSync(overridesPath) ? fs.readFileSync(overridesPath, 'utf8') : '';
+        const mgName = readConfKey(worldMt, 'mg_name', 'flat');
+        const mapgen = mgName === 'flat' ? 'FLAT' : 'TERRAIN';
         const timeSpeed = parseInt(readConfKey(overridesContent, 'time_speed', '72'), 10);
         const maxUsers = parseInt(readConfKey(overridesContent, 'max_users', '15'), 10);
         const defaultPrivs = readConfKey(overridesContent, 'default_privs', 'interact, shout');
         const visitorInteract = readConfKey(overridesContent, 'visitor_interact', 'true') !== 'false';
-        return jsonResponse(res, 200, { creativeMode, pvp, damage, timeSpeed, maxUsers, defaultPrivs, visitorInteract });
+        return jsonResponse(res, 200, { creativeMode, pvp, damage, timeSpeed, maxUsers, defaultPrivs, visitorInteract, mapgen });
 
     } else if (req.method === 'POST' && url.pathname === '/world/config/set') {
         const gameId = url.searchParams.get('gameId');
@@ -532,7 +542,7 @@ const server = http.createServer(async (req, res) => {
             return jsonResponse(res, 400, { error: 'Invalid or missing gameId' });
         }
         const body = await readBody(req);
-        const { creativeMode, pvp, damage, timeSpeed, maxUsers, defaultPrivs, visitorInteract } = body;
+        const { creativeMode, pvp, damage, timeSpeed, maxUsers, defaultPrivs, visitorInteract, mapgen } = body;
         const ALLOWED_PRIVS = new Set(['interact', 'shout', 'fly', 'fast', 'noclip']);
 
         const worldMtUpdates = [];
@@ -549,6 +559,10 @@ const server = http.createServer(async (req, res) => {
         if (damage !== undefined) {
             if (typeof damage !== 'boolean') return jsonResponse(res, 400, { error: 'damage must be a boolean' });
             worldMtUpdates.push({ key: 'enable_damage', value: String(damage) });
+        }
+        if (mapgen !== undefined) {
+            if (mapgen !== 'FLAT' && mapgen !== 'TERRAIN') return jsonResponse(res, 400, { error: 'mapgen must be FLAT or TERRAIN' });
+            worldMtUpdates.push({ key: 'mg_name', value: mapgen === 'TERRAIN' ? 'v7' : 'flat' });
         }
         if (timeSpeed !== undefined) {
             if (!Number.isInteger(timeSpeed) || timeSpeed < 0) return jsonResponse(res, 400, { error: 'timeSpeed must be a non-negative integer' });
@@ -571,11 +585,10 @@ const server = http.createServer(async (req, res) => {
         }
         if (worldMtUpdates.length === 0 && overrideUpdates.length === 0) return jsonResponse(res, 400, { error: 'No valid settings provided' });
 
-        const worldPath = path.join(WORLDS_DIR, gameId);
+        // Initialise the world directory and world.mt with defaults if they don't exist yet.
+        // createWorld is idempotent -- safe to call on every config/set.
+        const worldPath = createWorld(gameId);
         const worldMtPath = path.join(worldPath, 'world.mt');
-        if (!fs.existsSync(worldMtPath)) {
-            return jsonResponse(res, 404, { error: 'World not found' });
-        }
 
         const writeConfKey = (content, key, value) => {
             if (new RegExp(`^${key}\\s*=`, 'm').test(content)) {
