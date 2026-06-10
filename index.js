@@ -401,10 +401,39 @@ async function syncWorldMods(gameId, worldPath) {
     }
 }
 
-async function installGame(cdbPackage) {
+function validateCustomUrl(raw) {
+    let parsed;
+    try {
+        parsed = new URL(String(raw).trim());
+    } catch {
+        throw new Error('customDownloadUrl is not a valid URL');
+    }
+    if (parsed.protocol !== 'https:') {
+        throw new Error('customDownloadUrl must use https');
+    }
+    const allowedHosts = ['github.com', 'raw.githubusercontent.com'];
+    if (!allowedHosts.includes(parsed.hostname)) {
+        throw new Error(`customDownloadUrl host must be one of: ${allowedHosts.join(', ')}`);
+    }
+    if (!parsed.pathname.startsWith('/Gameclusters/')) {
+        throw new Error('customDownloadUrl path must start with /Gameclusters/');
+    }
+    if (!parsed.pathname.toLowerCase().endsWith('.zip')) {
+        throw new Error('customDownloadUrl must point to a .zip file');
+    }
+    return parsed.toString();
+}
+
+async function installGame(cdbPackage, customDownloadUrl) {
     const [author, name] = cdbPackage.split('/');
-    const downloadUrl = `https://content.luanti.org/packages/${author}/${name}/download/`;
-    console.log(`[orchestrator] Downloading game ${cdbPackage} from ContentDB...`);
+    let downloadUrl;
+    if (customDownloadUrl) {
+        downloadUrl = validateCustomUrl(customDownloadUrl);
+        console.log(`[orchestrator] Downloading game ${cdbPackage} from custom URL ${downloadUrl}...`);
+    } else {
+        downloadUrl = `https://content.luanti.org/packages/${author}/${name}/download/`;
+        console.log(`[orchestrator] Downloading game ${cdbPackage} from ContentDB...`);
+    }
 
     const zipBuffer = await new Promise((resolve, reject) => {
         const follow = (url, redirects = 0) => {
@@ -726,12 +755,12 @@ const server = http.createServer(async (req, res) => {
 
     } else if (req.method === 'POST' && url.pathname === '/install-game') {
         const body = await readBody(req);
-        const { cdbPackage } = body;
+        const { cdbPackage, customDownloadUrl } = body;
         if (!cdbPackage || typeof cdbPackage !== 'string' || !cdbPackage.includes('/')) {
             return jsonResponse(res, 400, { error: 'Invalid or missing cdbPackage' });
         }
         try {
-            const gameFolderName = await installGame(cdbPackage);
+            const gameFolderName = await installGame(cdbPackage, customDownloadUrl);
             return jsonResponse(res, 200, { ok: true, gameFolderName });
         } catch (err) {
             console.error(`[orchestrator] Failed to install game ${cdbPackage}:`, err);
