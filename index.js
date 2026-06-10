@@ -13,6 +13,7 @@ const SECRET = 'yEeTVZEVpTzQvt2CRpMrduJXrLWxrLTrB2uim7xESGKGE4IpIzEbHiY3gzX20Jcm
 const INTERNAL_SECRET = 'plex_int_KJ8mNqR2vX4wZpT6yHsA9bLcDgEuFj3k';
 const MANAGE_URL = 'http://127.0.0.1:8889';
 const WORLDS_DIR = '/var/games/minetest-server/.minetest/worlds';
+const GAMES_DIR = '/var/games/minetest-server/.minetest/games';
 const MOD_TEXTURES_DIR = '/var/games/minetest-server/.minetest/mods/plextoria_core/textures';
 const PORT_MIN = 30001;
 const PORT_MAX = 30999;
@@ -60,7 +61,7 @@ function unregisterRoute(vip) {
     execSync(`curl -s -X POST "${url}"`);
 }
 
-function createWorld(gameId) {
+function createWorld(gameId, gameFolderName = 'minetest_game') {
     const worldPath = path.join(WORLDS_DIR, gameId);
     if (!fs.existsSync(worldPath)) {
         fs.mkdirSync(worldPath, { recursive: true });
@@ -68,7 +69,7 @@ function createWorld(gameId) {
     const worldMtPath = path.join(worldPath, 'world.mt');
     if (!fs.existsSync(worldMtPath)) {
         fs.writeFileSync(worldMtPath, [
-            'gameid = minetest',
+            `gameid = ${gameFolderName}`,
             `world_name = ${gameId}`,
             'backend = sqlite3',
             'player_backend = sqlite3',
@@ -102,7 +103,7 @@ function generateRuntimeConf(worldPath) {
     const worldMt = fs.existsSync(worldMtPath)
         ? fs.readFileSync(worldMtPath, 'utf8')
         : '';
-    const WORLD_MT_KEYS = ['creative_mode', 'enable_pvp', 'enable_damage', 'mg_name'];
+    const WORLD_MT_KEYS = ['creative_mode', 'enable_pvp', 'enable_damage', 'mg_name', 'gameid'];
     let merged = globalConf;
     const applyConf = (source) => {
         for (const line of source.split('\n')) {
@@ -130,16 +131,22 @@ function generateRuntimeConf(worldPath) {
             merged += `\n${key} = ${value.trim()}\n`;
         }
     }
+    // Ensure Minetest knows where to find user-installed games
+    const gamePathEntry = 'game_path = /var/games/minetest-server/.minetest/games';
+    if (!merged.includes('game_path')) {
+        merged += `\n${gamePathEntry}\n`;
+    }
     const runtimeConfPath = path.join(worldPath, 'world_runtime.conf');
     fs.writeFileSync(runtimeConfPath, merged);
     return runtimeConfPath;
 }
 
-function startServer(gameId, worldPath, port) {
+function startServer(gameId, worldPath, port, gameFolderName = 'minetest_game') {
     const logPath = path.join(LOGS_DIR, `${gameId}.log`);
     const runtimeConfPath = generateRuntimeConf(worldPath);
     const proc = spawn('/usr/lib/minetest/minetestserver', [
         '--world', worldPath,
+        '--gameid', gameFolderName,
         '--port', String(port),
         '--config', runtimeConfPath,
         '--logfile', logPath,
@@ -394,6 +401,73 @@ async function syncWorldMods(gameId, worldPath) {
     }
 }
 
+async function installGame(cdbPackage) {
+    const [author, name] = cdbPackage.split('/');
+    const downloadUrl = `https://content.luanti.org/packages/${author}/${name}/download/`;
+    console.log(`[orchestrator] Downloading game ${cdbPackage} from ContentDB...`);
+
+    const zipBuffer = await new Promise((resolve, reject) => {
+        const follow = (url, redirects = 0) => {
+            if (redirects > 5) return reject(new Error('Too many redirects'));
+            const mod = url.startsWith('https') ? https : http;
+            mod.get(url, (res) => {
+                if (res.statusCode === 301 || res.statusCode === 302) {
+                    res.resume();
+                    let next = res.headers.location;
+                    if (next && next.startsWith('/')) {
+                        next = 'https://content.luanti.org' + next;
+                    }
+                    return follow(next, redirects + 1);
+                }
+                if (res.statusCode !== 200) {
+                    res.resume();
+                    return reject(new Error(`Download failed with status ${res.statusCode}`));
+                }
+                const chunks = [];
+                res.on('data', chunk => chunks.push(chunk));
+                res.on('end', () => resolve(Buffer.concat(chunks)));
+            }).on('error', reject);
+        };
+        follow(downloadUrl);
+    });
+
+    const zip = new AdmZip(zipBuffer);
+    const entries = zip.getEntries();
+
+    // Find the top-level directory name in the zip -- that becomes the game folder name
+    const topDirs = new Set();
+    for (const entry of entries) {
+        const parts = entry.entryName.split('/');
+        if (parts[0]) topDirs.add(parts[0]);
+    }
+    if (topDirs.size !== 1) {
+        throw new Error(`Expected exactly one top-level directory in zip, found: ${[...topDirs].join(', ')}`);
+    }
+    const gameFolderName = [...topDirs][0];
+    const destPath = path.join(GAMES_DIR, gameFolderName);
+
+    if (fs.existsSync(destPath)) {
+        console.log(`[orchestrator] Game ${gameFolderName} already installed, overwriting...`);
+        fs.rmSync(destPath, { recursive: true, force: true });
+    }
+
+    fs.mkdirSync(destPath, { recursive: true });
+    zip.extractAllTo(GAMES_DIR, true);
+    // Symlink into system games directory so Minetest can find it
+    const systemGamesDir = '/usr/share/games/minetest/games';
+    const symlinkPath = path.join(systemGamesDir, gameFolderName);
+    if (!fs.existsSync(symlinkPath)) {
+        try {
+            fs.symlinkSync(destPath, symlinkPath);
+            console.log(`[orchestrator] Symlinked ${gameFolderName} into system games directory`);
+        } catch (err) {
+            console.warn(`[orchestrator] Could not symlink ${gameFolderName} into system games directory -- may need manual symlink:`, err.message);
+        }
+    }
+    console.log(`[orchestrator] Installed game ${cdbPackage} as ${gameFolderName}`);
+    return gameFolderName;
+}
+
 function jsonResponse(res, status, data) {
     res.writeHead(status, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(data));
@@ -432,9 +506,11 @@ const server = http.createServer(async (req, res) => {
         try {
             const port = findFreePort();
             const vip = findFreeVip();
-            const worldPath = createWorld(gameId);
+            const cdbPackage = url.searchParams.get('cdbPackage') ?? 'Luanti/minetest_game';
+            const gameFolderName = cdbPackage.split('/')[1] ?? 'minetest_game';
+            const worldPath = createWorld(gameId, gameFolderName);
             await syncWorldMods(gameId, worldPath);
-            const proc = startServer(gameId, worldPath, port);
+            const proc = startServer(gameId, worldPath, port, gameFolderName);
             servers.set(gameId, { port, vip, process: proc });
             registerRoute(vip, port);
             saveState();
@@ -478,8 +554,8 @@ const server = http.createServer(async (req, res) => {
 
             await preloadAllSkins();
             await syncWorldMods(gameId, worldPath);
-
-            const proc = startServer(gameId, worldPath, port);
+            const restartGameid = (fs.existsSync(path.join(worldPath, 'world.mt')) ? fs.readFileSync(path.join(worldPath, 'world.mt'), 'utf8') : '').match(/^gameid\s*=\s*(.+)$/m)?.[1]?.trim() ?? 'minetest_game';
+            const proc = startServer(gameId, worldPath, port, restartGameid);
             servers.set(gameId, { port, vip, process: proc });
             registerRoute(vip, port);
             saveState();
@@ -513,7 +589,7 @@ const server = http.createServer(async (req, res) => {
         if (!gameId || !/^[a-zA-Z0-9_-]+$/.test(gameId)) {
             return jsonResponse(res, 400, { error: 'Invalid or missing gameId' });
         }
-        const defaults = { creativeMode: false, pvp: true, damage: true, timeSpeed: 72, maxUsers: 15, defaultPrivs: 'interact, shout', visitorInteract: true, mapgen: 'FLAT' };
+        const defaults = { creativeMode: false, pvp: true, damage: true, fallDamage: true, timeSpeed: 72, maxUsers: 15, defaultPrivs: 'interact, shout', visitorInteract: true, mapgen: 'FLAT' };
         const readConfKey = (content, key, defaultVal) => {
             const m = content.match(new RegExp(`^${key}\\s*=\\s*(.+)$`, 'm'));
             return m ? m[1].trim() : defaultVal;
@@ -534,7 +610,8 @@ const server = http.createServer(async (req, res) => {
         const maxUsers = parseInt(readConfKey(overridesContent, 'max_users', '15'), 10);
         const defaultPrivs = readConfKey(overridesContent, 'default_privs', 'interact, shout');
         const visitorInteract = readConfKey(overridesContent, 'visitor_interact', 'true') !== 'false';
-        return jsonResponse(res, 200, { creativeMode, pvp, damage, timeSpeed, maxUsers, defaultPrivs, visitorInteract, mapgen });
+        const fallDamage = readConfKey(overridesContent, 'enable_fall_damage', 'true') !== 'false';
+        return jsonResponse(res, 200, { creativeMode, pvp, damage, fallDamage, timeSpeed, maxUsers, defaultPrivs, visitorInteract, mapgen });
 
     } else if (req.method === 'POST' && url.pathname === '/world/config/set') {
         const gameId = url.searchParams.get('gameId');
@@ -542,7 +619,7 @@ const server = http.createServer(async (req, res) => {
             return jsonResponse(res, 400, { error: 'Invalid or missing gameId' });
         }
         const body = await readBody(req);
-        const { creativeMode, pvp, damage, timeSpeed, maxUsers, defaultPrivs, visitorInteract, mapgen } = body;
+        const { creativeMode, pvp, damage, fallDamage, timeSpeed, maxUsers, defaultPrivs, visitorInteract, mapgen, worldCreator } = body;
         const ALLOWED_PRIVS = new Set(['interact', 'shout', 'fly', 'fast', 'noclip']);
 
         const worldMtUpdates = [];
@@ -582,6 +659,14 @@ const server = http.createServer(async (req, res) => {
         if (visitorInteract !== undefined) {
             if (typeof visitorInteract !== 'boolean') return jsonResponse(res, 400, { error: 'visitorInteract must be a boolean' });
             overrideUpdates.push({ key: 'visitor_interact', value: String(visitorInteract) });
+        }
+        if (fallDamage !== undefined) {
+            if (typeof fallDamage !== 'boolean') return jsonResponse(res, 400, { error: 'fallDamage must be a boolean' });
+            overrideUpdates.push({ key: 'enable_fall_damage', value: String(fallDamage) });
+        }
+        if (worldCreator !== undefined) {
+            if (typeof worldCreator !== 'string' || !worldCreator.trim()) return jsonResponse(res, 400, { error: 'worldCreator must be a non-empty string' });
+            overrideUpdates.push({ key: 'world_creator', value: worldCreator.trim() });
         }
         if (worldMtUpdates.length === 0 && overrideUpdates.length === 0) return jsonResponse(res, 400, { error: 'No valid settings provided' });
 
@@ -625,7 +710,8 @@ const server = http.createServer(async (req, res) => {
                 try { fs.writeFileSync(logPath, ''); } catch {}
                 await preloadAllSkins();
                 await syncWorldMods(gameId, worldPath);
-                const proc = startServer(gameId, worldPath, port);
+                const configGameid = (fs.existsSync(path.join(worldPath, 'world.mt')) ? fs.readFileSync(path.join(worldPath, 'world.mt'), 'utf8') : '').match(/^gameid\s*=\s*(.+)$/m)?.[1]?.trim() ?? 'minetest_game';
+                const proc = startServer(gameId, worldPath, port, configGameid);
                 servers.set(gameId, { port, vip, process: proc });
                 registerRoute(vip, port);
                 saveState();
@@ -637,6 +723,20 @@ const server = http.createServer(async (req, res) => {
         }
 
         return jsonResponse(res, 200, { ok: true });
+
+    } else if (req.method === 'POST' && url.pathname === '/install-game') {
+        const body = await readBody(req);
+        const { cdbPackage } = body;
+        if (!cdbPackage || typeof cdbPackage !== 'string' || !cdbPackage.includes('/')) {
+            return jsonResponse(res, 400, { error: 'Invalid or missing cdbPackage' });
+        }
+        try {
+            const gameFolderName = await installGame(cdbPackage);
+            return jsonResponse(res, 200, { ok: true, gameFolderName });
+        } catch (err) {
+            console.error(`[orchestrator] Failed to install game ${cdbPackage}:`, err);
+            return jsonResponse(res, 500, { error: err.message });
+        }
 
     } else {
         return jsonResponse(res, 404, { error: 'Not found' });
