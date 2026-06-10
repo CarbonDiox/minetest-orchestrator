@@ -14,6 +14,33 @@ const INTERNAL_SECRET = 'plex_int_KJ8mNqR2vX4wZpT6yHsA9bLcDgEuFj3k';
 const MANAGE_URL = 'http://127.0.0.1:8889';
 const WORLDS_DIR = '/var/games/minetest-server/.minetest/worlds';
 const GAMES_DIR = '/var/games/minetest-server/.minetest/games';
+const GAME_MAP_FILE = '/home/darius/minetest-orchestrator/game-folder-map.json';
+
+function loadGameMap() {
+    try {
+        if (fs.existsSync(GAME_MAP_FILE)) {
+            return JSON.parse(fs.readFileSync(GAME_MAP_FILE, 'utf8'));
+        }
+    } catch (err) {
+        console.warn('[orchestrator] Could not read game folder map:', err.message);
+    }
+    return {};
+}
+
+function saveGameMap(map) {
+    try {
+        fs.writeFileSync(GAME_MAP_FILE, JSON.stringify(map, null, 2));
+    } catch (err) {
+        console.warn('[orchestrator] Could not write game folder map:', err.message);
+    }
+}
+
+function resolveGameFolder(cdbPackage) {
+    const map = loadGameMap();
+    if (map[cdbPackage]) return map[cdbPackage];
+    // Fallback for ContentDB games where the slug name matches the folder
+    return cdbPackage.split('/')[1] ?? 'minetest_game';
+}
 const MOD_TEXTURES_DIR = '/var/games/minetest-server/.minetest/mods/plextoria_core/textures';
 const PORT_MIN = 30001;
 const PORT_MAX = 30999;
@@ -493,6 +520,9 @@ async function installGame(cdbPackage, customDownloadUrl) {
             console.warn(`[orchestrator] Could not symlink ${gameFolderName} into system games directory -- may need manual symlink:`, err.message);
         }
     }
+    const gameMap = loadGameMap();
+    gameMap[cdbPackage] = gameFolderName;
+    saveGameMap(gameMap);
     console.log(`[orchestrator] Installed game ${cdbPackage} as ${gameFolderName}`);
     return gameFolderName;
 }
@@ -536,7 +566,7 @@ const server = http.createServer(async (req, res) => {
             const port = findFreePort();
             const vip = findFreeVip();
             const cdbPackage = url.searchParams.get('cdbPackage') ?? 'Luanti/minetest_game';
-            const gameFolderName = cdbPackage.split('/')[1] ?? 'minetest_game';
+            const gameFolderName = resolveGameFolder(cdbPackage);
             const worldPath = createWorld(gameId, gameFolderName);
             await syncWorldMods(gameId, worldPath);
             const proc = startServer(gameId, worldPath, port, gameFolderName);

@@ -1,3 +1,4 @@
 logs/
 state.json
 node_modules/
+game-folder-map.json
