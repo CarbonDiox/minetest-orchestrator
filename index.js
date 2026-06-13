@@ -123,6 +123,14 @@ function createWorld(gameId, gameFolderName = 'minetest_game') {
     if (!fs.existsSync(worldeditCommandsLink)) {
         fs.symlinkSync('/var/games/minetest-server/.minetest/mods/plextoria_core/vendor/worldedit/worldedit_commands', worldeditCommandsLink);
     }
+    const mobsLink = path.join(worldModsPath, 'mobs');
+    if (!fs.existsSync(mobsLink)) {
+        fs.symlinkSync('/var/games/minetest-server/.minetest/mods/plextoria_core/vendor/mobs', mobsLink);
+    }
+    const mobsAnimalLink = path.join(worldModsPath, 'mobs_animal');
+    if (!fs.existsSync(mobsAnimalLink)) {
+        fs.symlinkSync('/var/games/minetest-server/.minetest/mods/plextoria_core/vendor/mobs_animal', mobsAnimalLink);
+    }
     return worldPath;
 }
 
