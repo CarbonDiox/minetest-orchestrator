@@ -101,7 +101,7 @@ function createWorld(gameId, gameFolderName = 'minetest_game') {
             'backend = sqlite3',
             'player_backend = sqlite3',
             'auth_backend = sqlite3',
-            'mg_name = flat',
+            'mg_name = v7',
             'enable_damage = true',
             'enable_pvp = true',
             'creative_mode = false',
@@ -664,7 +664,7 @@ const server = http.createServer(async (req, res) => {
         if (!gameId || !/^[a-zA-Z0-9_-]+$/.test(gameId)) {
             return jsonResponse(res, 400, { error: 'Invalid or missing gameId' });
         }
-        const defaults = { creativeMode: false, pvp: true, damage: true, fallDamage: true, timeSpeed: 72, maxUsers: 15, defaultPrivs: 'interact, shout', visitorInteract: true, mapgen: 'FLAT' };
+        const defaults = { creativeMode: false, pvp: true, damage: true, fallDamage: true, timeSpeed: 72, maxUsers: 15, defaultPrivs: 'interact, shout', visitorInteract: true, mapgen: 'TERRAIN' };
         const readConfKey = (content, key, defaultVal) => {
             const m = content.match(new RegExp(`^${key}\\s*=\\s*(.+)$`, 'm'));
             return m ? m[1].trim() : defaultVal;
